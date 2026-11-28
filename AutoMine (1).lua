@@ -1,4 +1,4 @@
---[[ AUTO MINE v4 (rekonstruksi dari AUTO CHOP v17: nambang Ore, tombol & alur sama dengan nebang)
+--[[ AUTO MINE v5 (rekonstruksi dari AUTO CHOP v17: nambang Ore, tombol & alur sama dengan nebang)
      v2: penomoran ore tetap per lokasi (tahan respawn), tidak ngulang dari 1 saat scan ulang
      v3: - scan ulang otomatis tiap 20 detik (bisa diubah di menu), ore yang dilewati dicoba lagi setelah 20 detik
          - titik koordinat bisa lebih dari 1 (TAMBAH TITIK), hapus 1 titik / hapus semua
@@ -7,9 +7,23 @@
          - perbaikan: spam print dihapus, loop ganda saat START/STOP cepat dicegah, memori ore lama dibersihkan,
            error di loop utama tidak lagi membuat script macet diam-diam
      v4: - fungsi tunggu semua drop terambil dihapus, diganti WAKTU TUNGGU AMBIL DROP (bisa diatur di menu, default 4 detik)
-         - tombol RESET HITUNGAN untuk mengembalikan penghitung item ke 0 ]]--
+         - tombol RESET HITUNGAN untuk mengembalikan penghitung item ke 0
+     v5: - titik koordinat default otomatis terpasang (DEFAULT_POINTS), mode langsung "titik koordinat"
+         - tetap jalan setelah rejoin / pindah server (queue_on_teleport + penanda getgenv),
+           tunggu game & karakter selesai loading, tangani respawn karakter
+         - CATATAN: agar auto jalan lagi setelah teleport, simpan script ini di folder workspace
+           executor dengan nama sesuai AUTOLOAD_FILE (default "AutoMine.lua") ]]--
+
+if not game:IsLoaded() then game.Loaded:Wait() end
 
 local CONFIG = {
+    -- titik koordinat default (otomatis terpasang saat script jalan)
+    DEFAULT_POINTS    = {
+        Vector3.new(-245, 43, -401),  -- titik 1
+        Vector3.new(-438, 45, -191),  -- titik 2
+    },
+    AUTOLOAD_FILE     = "AutoMine.lua", -- nama file di workspace executor untuk dijalankan ulang setelah teleport
+
     ORE_KEYWORDS      = {"ore"},  -- nama model/part ore mengandung salah satu kata ini (mis. "Iron Ore", "CopperOre")
     ORE_IGNORE_WORDS  = {"more", "core", "store", "explore", "restore", "score", "spore", "ignore", "before", "bore", "shore", "wore", "sore", "snore"}, -- nama berisi kata ini BUKAN ore
     MINE_KEY          = Enum.KeyCode.F,
@@ -82,8 +96,11 @@ local UserInputService = game:GetService("UserInputService")
 local TweenService = game:GetService("TweenService")
 
 local lp = Players.LocalPlayer
+while not lp do task.wait() lp = Players.LocalPlayer end
 local env = (getgenv and getgenv()) or _G
 if env.__AutoMineStop then pcall(env.__AutoMineStop) end
+if not lp.Character then lp.CharacterAdded:Wait() end
+lp.Character:WaitForChild("HumanoidRootPart", 15)
 
 local running = false
 local runToken = 0
@@ -92,13 +109,14 @@ local scanning = false
 local pendingScan = false
 local needRescan = false
 local lastScanAt = 0
-local mode = "map"                   -- "map" = seluruh map | "coord" = di titik-titik koordinat
+local mode = "coord"                 -- "map" = seluruh map | "coord" = di titik-titik koordinat
 local radius = CONFIG.DEFAULT_RADIUS
 local reachTimeout = CONFIG.REACH_TIMEOUT
 local afterMineDelay = CONFIG.AFTER_MINE_DELAY
 local pickupWait = CONFIG.PICKUP_WAIT
 local rescanInterval = CONFIG.RESCAN_INTERVAL
 local coordPoints = {}               -- { {pos = Vector3}, ... }
+for _, p in ipairs(CONFIG.DEFAULT_POINTS or {}) do table.insert(coordPoints, {pos = p}) end
 local zoneFolder = nil
 local patrolIdx = 0
 local minedCount = 0
@@ -1854,3 +1872,52 @@ end
 
 closeBtn.MouseButton1Click:Connect(stopAll)
 env.__AutoMineStop = stopAll
+
+----------------------------------------------------------------
+-- Respawn karakter: lepas tombol & kembalikan kamera (loop otomatis pakai karakter baru)
+----------------------------------------------------------------
+table.insert(connections, lp.CharacterAdded:Connect(function(ch)
+    releaseAll()
+    camByUs = false
+    pcall(function() camera().CameraType = Enum.CameraType.Custom end)
+    ch:WaitForChild("HumanoidRootPart", 15)
+    if running then setStatus("Karakter respawn, lanjut menambang...") end
+end))
+
+----------------------------------------------------------------
+-- Tetap jalan setelah rejoin / pindah server (queue_on_teleport, tidak dobel)
+----------------------------------------------------------------
+do
+    local queue = queue_on_teleport or (syn and syn.queue_on_teleport) or (fluxus and fluxus.queue_on_teleport)
+    if queue then
+        local src = ([[
+            if not game:IsLoaded() then game.Loaded:Wait() end
+            local env = (getgenv and getgenv()) or _G
+            if env.__AutoMineLoading then return end
+            env.__AutoMineLoading = true
+            local ok, err = pcall(function()
+                if isfile and isfile(%q) then loadstring(readfile(%q))() end
+            end)
+            env.__AutoMineLoading = false
+            if not ok then warn("AutoMine autoload error:", err) end
+        ]]):format(CONFIG.AUTOLOAD_FILE, CONFIG.AUTOLOAD_FILE)
+        env.__AutoMineQueued = false
+        table.insert(connections, lp.OnTeleport:Connect(function(state)
+            if state == Enum.TeleportState.Started and not env.__AutoMineQueued then
+                env.__AutoMineQueued = true
+                pcall(queue, src)
+            end
+        end))
+    end
+end
+
+----------------------------------------------------------------
+-- Pasang titik default & langsung tandai ore di titik koordinat
+----------------------------------------------------------------
+drawCoordMarker()
+refreshModeButtons()
+refreshPointUI()
+if #coordPoints > 0 then
+    setStatus(("%d titik default terpasang. Menandai ore..."):format(#coordPoints))
+    task.spawn(scanOres)
+end
