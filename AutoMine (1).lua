@@ -12,7 +12,10 @@
          - tetap jalan setelah rejoin / pindah server (queue_on_teleport + penanda getgenv),
            tunggu game & karakter selesai loading, tangani respawn karakter
          - CATATAN: agar auto jalan lagi setelah teleport, simpan script ini di folder workspace
-           executor dengan nama sesuai AUTOLOAD_FILE (default "AutoMine.lua") ]]--
+           executor dengan nama sesuai AUTOLOAD_FILE (default "AutoMine.lua")
+     v6: - begitu waktu TUNGGU AMBIL DROP habis, langsung pergi ke ore berikutnya (kegiatan lain ditinggalkan)
+         - rute ke ore berikutnya dihitung DI SAAT menunggu drop, jadi bisa langsung jalan
+         - scan ulang otomatis berjalan di latar belakang (tidak lagi menahan karakter sebelum pergi) ]]--
 
 if not game:IsLoaded() then game.Loaded:Wait() end
 
@@ -1148,12 +1151,12 @@ local function scanOres()
     end
 end
 
-local function nextOre()
+local function nextOre(exclude)
     local r = root()
     if not r then return end
     local best, bd
     for _, t in ipairs(ores) do
-        if t.Parent and not doneOres[t] and not isExcluded(t) then
+        if t ~= exclude and t.Parent and not doneOres[t] and not isExcluded(t) then
             local d = flatDist(posOf(t), r.Position)
             if (not bd or d < bd) and not isTaken(t) then best, bd = t, d end
         end
@@ -1329,6 +1332,34 @@ local function computeRoute(target)
     return nil
 end
 
+-- hitung rute ke ore berikutnya di latar belakang (dipakai saat menunggu drop)
+local prefetch = nil   -- {ore, from, route, done}
+local function startPrefetch(exclude)
+    prefetch = nil
+    if not CONFIG.ROUTE_ENABLED then return end
+    local nxt = nextOre(exclude)
+    local r = root()
+    local p = nxt and posOf(nxt)
+    if not (nxt and r and p) then return end
+    local job = {ore = nxt, from = r.Position, done = false}
+    prefetch = job
+    task.spawn(function()
+        local ok, route = pcall(computeRoute, p)
+        job.route = ok and route or nil
+        job.done = true
+    end)
+end
+
+-- ambil rute siap pakai kalau untuk ore yang sama & karakter belum pindah
+local function takePrefetch(ore)
+    local job = prefetch
+    prefetch = nil
+    if not job or job.ore ~= ore or not job.done or not job.route then return nil end
+    local r = root()
+    if not r or (r.Position - job.from).Magnitude > 4 then return nil end
+    return job.route
+end
+
 -- ikuti rute titik demi titik. return true kalau sampai ujung rute (atau dihentikan abortFn), false kalau nyangkut
 local function followRoute(route, abortFn, maxTime)
     setCam(true)
@@ -1420,6 +1451,7 @@ local function approachOre(ore, id)
         return invalid() or mineButtonVisible()
     end
 
+    local readyRoute = takePrefetch(ore)
     local p = posOf(ore)
     if not p then return false end
     invAt = 0
@@ -1430,8 +1462,13 @@ local function approachOre(ore, id)
     if CONFIG.ROUTE_ENABLED then
         for attempt = 1, CONFIG.ROUTE_MAX_TRIES do
             if not running or left() <= 0 then break end
-            setStatus(("Ore #%d: menghitung rute (%d/%d)..."):format(id, attempt, CONFIG.ROUTE_MAX_TRIES))
-            local route = computeRoute(p)
+            local route
+            if attempt == 1 and readyRoute then
+                route = readyRoute                  -- rute sudah dihitung saat menunggu drop
+            else
+                setStatus(("Ore #%d: menghitung rute (%d/%d)..."):format(id, attempt, CONFIG.ROUTE_MAX_TRIES))
+                route = computeRoute(p)
+            end
             if not route then break end             -- tidak ada rute: pakai cara bertahap di bawah
             drawRoute(route)
             setStatus(("Ore #%d: mengikuti rute (%d titik, sisa %ds)"):format(id, #route, math.max(0, math.floor(left()))))
@@ -1550,12 +1587,16 @@ local function mineOreInner(ore)
         if CONFIG.PICKUP_ENABLED and running and not isExcluded(ore) then
             -- ambil hasil: F 1 kali, lalu tunggu sesuai waktu di menu (tidak menunggu semua drop terambil)
             tap(CONFIG.MINE_KEY, 0.05)
+            startPrefetch(ore)                      -- sambil menunggu, siapkan rute ke ore berikutnya
             local pt0 = os.clock()
             while running and os.clock() - pt0 < pickupWait do
                 local left = math.max(0, pickupWait - (os.clock() - pt0))
                 setStatus(("Ore #%d: ambil drop (F x1), tunggu %.1f dtk..."):format(id, left))
                 task.wait(0.1)
             end
+            -- waktu habis: tinggalkan semuanya, langsung ke target berikutnya
+            releaseAll()
+            setStatus(("Ore #%d: waktu ambil drop habis, langsung ke ore berikutnya"):format(id))
         end
     end
 
@@ -1592,10 +1633,11 @@ local function mainLoopInner(token)
         else
             pruneMarks()
             refreshMarkStates()
-            -- scan ulang otomatis tiap rescanInterval detik (default 20)
-            if needRescan or os.clock() - lastScanAt >= rescanInterval then
+            -- scan ulang otomatis tiap rescanInterval detik (default 20), di latar belakang
+            -- supaya tidak menahan karakter sebelum pergi ke ore berikutnya
+            if (needRescan or os.clock() - lastScanAt >= rescanInterval) and not scanning then
                 needRescan = false
-                scanOres()
+                task.spawn(scanOres)
             end
 
             local target = nextOre()
@@ -1605,6 +1647,7 @@ local function mainLoopInner(token)
                 else
                     mineOre(target)
                 end
+                continue                            -- langsung ke target berikutnya, tanpa jeda
             elseif alive(token) then
                 local waiting = 0
                 for _, t in ipairs(ores) do
@@ -1678,6 +1721,7 @@ local function toggleRun()
         end)
     else
         running = false
+        prefetch = nil
         releaseAll()
         setCam(false)
         clearRoute()
