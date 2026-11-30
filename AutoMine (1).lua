@@ -15,7 +15,13 @@
            executor dengan nama sesuai AUTOLOAD_FILE (default "AutoMine.lua")
      v6: - begitu waktu TUNGGU AMBIL DROP habis, langsung pergi ke ore berikutnya (kegiatan lain ditinggalkan)
          - rute ke ore berikutnya dihitung DI SAAT menunggu drop, jadi bisa langsung jalan
-         - scan ulang otomatis berjalan di latar belakang (tidak lagi menahan karakter sebelum pergi) ]]--
+         - scan ulang otomatis berjalan di latar belakang (tidak lagi menahan karakter sebelum pergi)
+     v7: - kalau player SUDAH di ore / di atas ore tapi tombol Mine tidak muncul (ore masih terdeteksi),
+           otomatis tekan Q (pakai/lepas pickaxe) untuk memasang ulang pickaxe yang terlepas karena error
+         - cek status pickaxe: terlepas -> Q x1 | terpasang tapi tombol tetap tidak muncul -> Q x2 (pasang ulang)
+           | tidak bisa dicek -> Q x1, kalau gagal Q lagi (kembalikan)
+         - perbaikan pickaxe juga dicoba saat F ditekan tapi "Stop Mining" tidak muncul
+         - tombol AUTO Q PICKAXE: ON/OFF di menu ]]--
 
 if not game:IsLoaded() then game.Loaded:Wait() end
 
@@ -51,6 +57,18 @@ local CONFIG = {
     DONE_EXPIRE       = 20,     -- detik: ore yang dilewati (tidak terjangkau/gagal) tidak dipilih lagi selama ini
     MINED_EXPIRE      = 15,     -- detik: ore yang berhasil ditambang boleh dipilih lagi (kalau respawn)
     USE_PATHFINDING   = true,
+
+    -- perbaikan pickaxe terlepas (tombol Mine tidak muncul padahal sudah di ore)
+    TOOL_FIX_ENABLED  = true,   -- false = matikan fitur tekan Q otomatis
+    TOOL_KEY          = Enum.KeyCode.Q, -- tombol pakai/lepas pickaxe (toggle)
+    TOOL_NEAR_DIST    = 6,      -- stud: jarak player ke permukaan ore agar dianggap "sudah di ore / di atas ore"
+    TOOL_NEAR_WAIT    = 1,      -- detik: tunggu tombol Mine muncul dulu sebelum menekan Q
+    TOOL_WAIT         = 1.5,    -- detik: tunggu tombol Mine muncul setelah Q ditekan
+    TOOL_TOGGLE_GAP   = 0.6,    -- detik: jeda antara Q (lepas) dan Q (pakai lagi)
+    TOOL_MAX_FIX      = 2,      -- maksimal percobaan perbaikan pickaxe per ore
+    TOOL_EQUIP_FALLBACK = true, -- kalau Q tidak berhasil, coba pasang pickaxe langsung dari Backpack
+    PICKAXE_WORDS     = {"pickaxe", "pick", "drill", "beliung"}, -- nama Tool pickaxe
+    PICKAXE_ANY_TOOL  = true,   -- kalau tidak ada Tool bernama pickaxe, Tool apa pun dianggap pickaxe
 
     -- penomoran tetap per lokasi
     SLOT_TOLERANCE    = 3,      -- stud: ore baru sedekat ini dari lokasi ore lama = memakai nomor lama (naikkan, mis. 6, kalau ore bergeser saat respawn)
@@ -140,6 +158,7 @@ local takenMap, takenAt = {}, 0
 local attrIgnore = false
 local currentOre = nil
 local otherPosOn = true
+local toolFixOn = CONFIG.TOOL_FIX_ENABLED
 
 for _, o in ipairs(Workspace:GetChildren()) do
     if o.Name == "AutoMine_CoordMarker" or o.Name == "AutoMine_RouteMarker" then o:Destroy() end
@@ -171,7 +190,7 @@ local COLORS = {
     accent = Color3.fromRGB(70, 200, 120),
 }
 
-local WIDTH, BAR_H, BODY_H = 260, 34, 578
+local WIDTH, BAR_H, BODY_H = 260, 34, 614
 -- tinggi area menu yang terlihat (bisa di-scroll kalau layar pendek, mis. HP)
 local BODY_VIEW = BODY_H
 do
@@ -355,11 +374,14 @@ Instance.new("UICorner", exBox).CornerRadius = UDim.new(0, 6)
 local posBtn = mkBtn("DETEKSI POSISI PLAYER: ON", 410, COLORS.accent)
 posBtn.TextColor3 = Color3.fromRGB(10, 30, 15)
 
-local resetBtn = mkBtn("RESET HITUNGAN", 446, COLORS.orange)
+local toolBtn = mkBtn("AUTO Q PICKAXE: ON", 446, COLORS.accent)
+toolBtn.TextColor3 = Color3.fromRGB(10, 30, 15)
+
+local resetBtn = mkBtn("RESET HITUNGAN", 482, COLORS.orange)
 
 local statusBox = Instance.new("Frame", body)
 statusBox.Size = UDim2.new(1, -20, 0, 84)
-statusBox.Position = UDim2.new(0, 10, 0, 484)
+statusBox.Position = UDim2.new(0, 10, 0, 520)
 statusBox.BackgroundColor3 = COLORS.bar
 statusBox.BorderSizePixel = 0
 Instance.new("UICorner", statusBox).CornerRadius = UDim.new(0, 8)
@@ -1433,6 +1455,99 @@ local function waitButton(t)
 end
 
 ----------------------------------------------------------------
+-- Perbaikan pickaxe terlepas (tekan Q = pakai/lepas pickaxe)
+----------------------------------------------------------------
+-- jarak player ke permukaan kotak ore (0 = di dalam / menempel). Berdiri di atas ore ~ 3 stud
+local function distToOre(ore)
+    local r = root()
+    if not r then return math.huge end
+    local ok, cf, size = pcall(boundsOf, ore)
+    if not ok or not cf or not size then return math.huge end
+    local lpos = cf:PointToObjectSpace(r.Position)
+    local h = size / 2
+    local c = Vector3.new(math.clamp(lpos.X, -h.X, h.X), math.clamp(lpos.Y, -h.Y, h.Y), math.clamp(lpos.Z, -h.Z, h.Z))
+    return (r.Position - cf:PointToWorldSpace(c)).Magnitude
+end
+
+-- player berdiri di atas ore (posisi datar di dalam kotak ore & lebih tinggi dari puncaknya)
+local function onTopOf(ore)
+    local r = root()
+    if not r then return false end
+    local ok, cf, size = pcall(boundsOf, ore)
+    if not ok or not cf then return false end
+    local lpos = cf:PointToObjectSpace(r.Position)
+    return math.abs(lpos.X) <= size.X / 2 + 1 and math.abs(lpos.Z) <= size.Z / 2 + 1 and lpos.Y > size.Y / 2
+end
+
+local function findPickaxe(container)
+    if not container then return nil end
+    local any
+    for _, c in ipairs(container:GetChildren()) do
+        if c:IsA("Tool") then
+            if nameHas(c.Name, CONFIG.PICKAXE_WORDS) then return c end
+            any = any or c
+        end
+    end
+    return CONFIG.PICKAXE_ANY_TOOL and any or nil
+end
+
+-- "equipped" | "unequipped" | "unknown" (game tidak memakai Tool biasa)
+local function toolState()
+    local eq = findPickaxe(lp.Character)
+    if eq then return "equipped", eq end
+    local bp = findPickaxe(lp:FindFirstChildOfClass("Backpack"))
+    if bp then return "unequipped", bp end
+    return "unknown"
+end
+
+-- tekan Q untuk memasang (ulang) pickaxe. return true kalau tombol Mine akhirnya muncul
+local function fixPickaxe(id)
+    if not toolFixOn or not running then return false end
+    local function check()
+        mineCacheAt = 0
+        return waitButton(CONFIG.TOOL_WAIT)
+    end
+    local state = toolState()
+
+    if state == "unequipped" then
+        setStatus(("Ore #%d: pickaxe terlepas, tekan Q untuk memakai..."):format(id))
+        tap(CONFIG.TOOL_KEY, 0.05)
+        if check() then return true end
+        if not running then return false end
+        local st, tool = toolState()
+        if st == "unequipped" and CONFIG.TOOL_EQUIP_FALLBACK and tool then
+            setStatus(("Ore #%d: Q tidak berhasil, pasang pickaxe dari Backpack..."):format(id))
+            local hum = lp.Character and lp.Character:FindFirstChildOfClass("Humanoid")
+            if hum then pcall(function() hum:EquipTool(tool) end) end
+            if check() then return true end
+        end
+        return false
+
+    elseif state == "equipped" then
+        -- pickaxe terpasang tapi tombol tidak muncul: lepas lalu pasang lagi
+        setStatus(("Ore #%d: tombol Mine tidak muncul, pasang ulang pickaxe (Q x2)..."):format(id))
+        tap(CONFIG.TOOL_KEY, 0.05)
+        task.wait(CONFIG.TOOL_TOGGLE_GAP)
+        tap(CONFIG.TOOL_KEY, 0.05)
+        if check() then return true end
+        if running and toolState() == "unequipped" then
+            tap(CONFIG.TOOL_KEY, 0.05)                 -- pastikan pickaxe tetap terpasang
+            if check() then return true end
+        end
+        return false
+
+    else
+        -- status pickaxe tidak bisa dicek: Q sekali, kalau gagal Q lagi (kembalikan ke semula)
+        setStatus(("Ore #%d: tombol Mine tidak muncul, tekan Q (pakai pickaxe)..."):format(id))
+        tap(CONFIG.TOOL_KEY, 0.05)
+        if check() then return true end
+        if not running then return false end
+        tap(CONFIG.TOOL_KEY, 0.05)
+        return check()
+    end
+end
+
+----------------------------------------------------------------
 -- Mine (F ditekan 1 kali, selesai otomatis saat "Stop Mining" hilang)
 ----------------------------------------------------------------
 local function approachOre(ore, id)
@@ -1451,12 +1566,27 @@ local function approachOre(ore, id)
         return invalid() or mineButtonVisible()
     end
 
+    -- sudah di ore / di atas ore tapi tombol Mine tidak muncul -> coba Q (pickaxe terlepas)
+    local fixes = 0
+    local function tryTool()
+        if not toolFixOn or fixes >= CONFIG.TOOL_MAX_FIX or not running then return false end
+        if distToOre(ore) > CONFIG.TOOL_NEAR_DIST and not onTopOf(ore) then return false end
+        invAt = 0
+        if invalid() then return false end
+        if waitButton(CONFIG.TOOL_NEAR_WAIT) then return true end
+        fixes = fixes + 1
+        setStatus(("Sudah %s ore #%d tapi tombol Mine tidak muncul, cek pickaxe (%d/%d)...")
+            :format(onTopOf(ore) and "di atas" or "di dekat", id, fixes, CONFIG.TOOL_MAX_FIX))
+        return fixPickaxe(id)
+    end
+
     local readyRoute = takePrefetch(ore)
     local p = posOf(ore)
     if not p then return false end
     invAt = 0
     if invalid() then return false end
     if waitButton(0.3) then return true end
+    if tryTool() then return true end
 
     -- 0. hitung rute dulu (garis hijau), baru bergerak; kalau nyangkut, hitung ulang dari posisi sekarang
     if CONFIG.ROUTE_ENABLED then
@@ -1476,6 +1606,7 @@ local function approachOre(ore, id)
             invAt = 0
             if invalid() then clearRoute() return false end
             if waitButton(0.5) then clearRoute() return true end
+            if tryTool() then clearRoute() return true end
             if okr then break end                   -- rute selesai tapi tombol belum muncul: lanjut mendekat bertahap
         end
         clearRoute()
@@ -1489,6 +1620,7 @@ local function approachOre(ore, id)
         invAt = 0
         if invalid() then return false end
         if waitButton(0.5) then return true end
+        if tryTool() then return true end
     end
 
     -- 2. putari ore
@@ -1504,12 +1636,14 @@ local function approachOre(ore, id)
         invAt = 0
         if invalid() then return false end
         if waitButton(0.4) then return true end
+        if tryTool() then return true end
         walkTo(p, 2, math.min(left(), 4), abort)
         invAt = 0
         if invalid() then return false end
         if waitButton(0.4) then return true end
+        if tryTool() then return true end
     end
-    return waitButton(0.2)
+    return waitButton(0.2) or tryTool()
 end
 
 local function mineOreInner(ore)
@@ -1541,6 +1675,7 @@ local function mineOreInner(ore)
     local start = os.clock()
     local lastTap = start
     local retries = 0
+    local toolFixes = 0
     local sawStop = false
     local goneSince = nil
     local finished = false
@@ -1572,6 +1707,14 @@ local function mineOreInner(ore)
             if retries < CONFIG.START_RETRIES and mineButtonVisible() then
                 retries = retries + 1
                 tap(CONFIG.MINE_KEY, 0.05)
+                lastTap = os.clock()
+            elseif toolFixOn and toolFixes < CONFIG.TOOL_MAX_FIX and not mineButtonVisible() then
+                -- F sudah ditekan tapi tidak menambang & tombol Mine hilang: kemungkinan pickaxe terlepas
+                toolFixes = toolFixes + 1
+                if fixPickaxe(id) and running then
+                    tap(CONFIG.MINE_KEY, 0.05)
+                    setStatus(("Mine #%d (F setelah pasang pickaxe), menunggu Stop Mining..."):format(id))
+                end
                 lastTap = os.clock()
             else
                 setStatus(("Ore #%d: Stop Mining tidak muncul, dilewati"):format(id))
@@ -1831,6 +1974,21 @@ posBtn.MouseButton1Click:Connect(function()
     setStatus(otherPosOn
         and "Deteksi player lain berdasarkan posisi: ON"
         or  "Deteksi player lain berdasarkan posisi: OFF (ore tetap ditambang walau ada player lain di dekatnya)")
+end)
+
+local function refreshToolBtn()
+    toolBtn.Text = "AUTO Q PICKAXE: " .. (toolFixOn and "ON" or "OFF")
+    toolBtn.BackgroundColor3 = toolFixOn and COLORS.accent or COLORS.field
+    toolBtn.TextColor3 = toolFixOn and Color3.fromRGB(10, 30, 15) or Color3.new(1, 1, 1)
+end
+refreshToolBtn()
+
+toolBtn.MouseButton1Click:Connect(function()
+    toolFixOn = not toolFixOn
+    refreshToolBtn()
+    setStatus(toolFixOn
+        and "Auto Q pickaxe: ON (tekan Q kalau sudah di ore tapi tombol Mine tidak muncul)"
+        or  "Auto Q pickaxe: OFF")
 end)
 
 exBox.FocusLost:Connect(function()
