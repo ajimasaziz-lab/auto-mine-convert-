@@ -21,7 +21,10 @@
          - cek status pickaxe: terlepas -> Q x1 | terpasang tapi tombol tetap tidak muncul -> Q x2 (pasang ulang)
            | tidak bisa dicek -> Q x1, kalau gagal Q lagi (kembalikan)
          - perbaikan pickaxe juga dicoba saat F ditekan tapi "Stop Mining" tidak muncul
-         - tombol AUTO Q PICKAXE: ON/OFF di menu ]]--
+         - tombol AUTO Q PICKAXE: ON/OFF di menu
+     v8: - AUTO RESPAWN: kalau muncul teks "You Died", tambang dijeda, tunggu hitung mundur selesai
+           (tombol Respawn muncul & tidak berisi angka lagi), lalu tombol "Respawn" ditekan otomatis
+         - tombol AUTO RESPAWN: ON/OFF di menu ]]--
 
 if not game:IsLoaded() then game.Loaded:Wait() end
 
@@ -106,6 +109,14 @@ local CONFIG = {
     OTHER_MAX_SPEED    = 3,     -- player lain harus hampir diam (stud/detik)
     OTHER_REQUIRE_ANIM = false, -- true = harus ada animasi bernama OTHER_ANIM_WORDS
     OTHER_ANIM_WORDS   = {"mine", "mining", "pickaxe", "swing", "dig", "hit"},
+
+    -- auto respawn (layar "You Died")
+    RESPAWN_ENABLED     = true,
+    DIED_TEXT           = "you died",  -- teks layar mati (tidak peka huruf besar/kecil)
+    RESPAWN_TEXT        = "respawn",   -- teks tombol respawn
+    RESPAWN_EXTRA_DELAY = 0.5,         -- detik: jeda tambahan setelah hitung mundur selesai
+    RESPAWN_RETRY_GAP   = 1.5,         -- detik: jeda antar klik kalau layar mati belum hilang
+    RESPAWN_MAX_WAIT    = 90,          -- detik: batas maksimal menunggu di layar mati
 }
 
 local Players = game:GetService("Players")
@@ -159,6 +170,8 @@ local attrIgnore = false
 local currentOre = nil
 local otherPosOn = true
 local toolFixOn = CONFIG.TOOL_FIX_ENABLED
+local respawnOn = CONFIG.RESPAWN_ENABLED
+local respawnBusy = false            -- true selama layar "You Died" ditangani (tambang dijeda)
 
 for _, o in ipairs(Workspace:GetChildren()) do
     if o.Name == "AutoMine_CoordMarker" or o.Name == "AutoMine_RouteMarker" then o:Destroy() end
@@ -190,7 +203,7 @@ local COLORS = {
     accent = Color3.fromRGB(70, 200, 120),
 }
 
-local WIDTH, BAR_H, BODY_H = 260, 34, 614
+local WIDTH, BAR_H, BODY_H = 260, 34, 650
 -- tinggi area menu yang terlihat (bisa di-scroll kalau layar pendek, mis. HP)
 local BODY_VIEW = BODY_H
 do
@@ -377,11 +390,14 @@ posBtn.TextColor3 = Color3.fromRGB(10, 30, 15)
 local toolBtn = mkBtn("AUTO Q PICKAXE: ON", 446, COLORS.accent)
 toolBtn.TextColor3 = Color3.fromRGB(10, 30, 15)
 
-local resetBtn = mkBtn("RESET HITUNGAN", 482, COLORS.orange)
+local respawnBtn = mkBtn("AUTO RESPAWN: ON", 482, COLORS.accent)
+respawnBtn.TextColor3 = Color3.fromRGB(10, 30, 15)
+
+local resetBtn = mkBtn("RESET HITUNGAN", 518, COLORS.orange)
 
 local statusBox = Instance.new("Frame", body)
 statusBox.Size = UDim2.new(1, -20, 0, 84)
-statusBox.Position = UDim2.new(0, 10, 0, 520)
+statusBox.Position = UDim2.new(0, 10, 0, 556)
 statusBox.BackgroundColor3 = COLORS.bar
 statusBox.BorderSizePixel = 0
 Instance.new("UICorner", statusBox).CornerRadius = UDim.new(0, 8)
@@ -1218,7 +1234,7 @@ local function walkDirect(target, stopDist, timeout, abortFn)
     local r0 = root()
     local lastPos, lastCheck = r0 and r0.Position, os.clock()
     local stuck = 0
-    while running and os.clock() - t0 < timeout do
+    while running and not respawnBusy and os.clock() - t0 < timeout do
         local r = root()
         if not r then break end
         local flat = Vector3.new(target.X - r.Position.X, 0, target.Z - r.Position.Z)
@@ -1563,7 +1579,7 @@ local function approachOre(ore, id)
         return invCache
     end
     local function abort()
-        return invalid() or mineButtonVisible()
+        return respawnBusy or invalid() or mineButtonVisible()
     end
 
     -- sudah di ore / di atas ore tapi tombol Mine tidak muncul -> coba Q (pickaxe terlepas)
@@ -1651,7 +1667,7 @@ local function mineOreInner(ore)
     setStatus(("Menuju ore #%d..."):format(id))
 
     local reached = approachOre(ore, id)
-    if not running then return end
+    if not running or respawnBusy then return end
     if isExcluded(ore) then return end
     if not reached then
         if isMined(ore) then
@@ -1681,6 +1697,7 @@ local function mineOreInner(ore)
     local finished = false
 
     while running do
+        if respawnBusy then return end              -- mati: tinggalkan ore ini
         if isExcluded(ore) then return end
         if isMined(ore) then
             finished = true
@@ -1771,7 +1788,9 @@ local function mainLoopInner(token)
     scanOres()
 
     while alive(token) do
-        if not root() then
+        if respawnBusy then
+            task.wait(0.5)                          -- sedang di layar "You Died", tunggu respawn
+        elseif not root() then
             task.wait(1)
         else
             pruneMarks()
@@ -2074,6 +2093,136 @@ end
 
 closeBtn.MouseButton1Click:Connect(stopAll)
 env.__AutoMineStop = stopAll
+
+----------------------------------------------------------------
+-- AUTO RESPAWN: layar "You Died" -> tunggu hitung mundur -> klik "Respawn"
+----------------------------------------------------------------
+local GuiService = game:GetService("GuiService")
+
+local function refreshRespawnBtn()
+    respawnBtn.Text = "AUTO RESPAWN: " .. (respawnOn and "ON" or "OFF")
+    respawnBtn.BackgroundColor3 = respawnOn and COLORS.accent or COLORS.field
+    respawnBtn.TextColor3 = respawnOn and Color3.fromRGB(10, 30, 15) or Color3.new(1, 1, 1)
+end
+refreshRespawnBtn()
+respawnBtn.MouseButton1Click:Connect(function()
+    respawnOn = not respawnOn
+    refreshRespawnBtn()
+    setStatus("Auto respawn: " .. (respawnOn and "ON" or "OFF"))
+end)
+
+local function diedScreenShown()
+    local t = CONFIG.DIED_TEXT
+    return scanGuiText(function(s) return s:find(t, 1, true) ~= nil end)
+end
+
+-- cari tombol Respawn yang terlihat (TextButton, atau ImageButton/TextLabel berisi teks respawn)
+local function findRespawnButton()
+    local pg = lp:FindFirstChildOfClass("PlayerGui")
+    if not pg then return nil end
+    local want = CONFIG.RESPAWN_TEXT
+    for _, d in ipairs(pg:GetDescendants()) do
+        if (d:IsA("TextButton") or d:IsA("TextLabel")) and d.Text ~= ""
+            and d.Text:lower():find(want, 1, true) and guiShown(d, pg) then
+            if d:IsA("GuiButton") then return d, d end
+            local b = d:FindFirstAncestorWhichIsA("GuiButton")
+            if b and guiShown(b, pg) then return b, d end
+        end
+    end
+    return nil
+end
+
+-- hitung mundur masih jalan? (teks tombol berisi angka, atau label di layar mati berisi angka)
+local function countdownRunning(btn, lbl)
+    if lbl.Text:find("%d") then return true end
+    if btn ~= lbl and btn:IsA("TextButton") and btn.Text:find("%d") then return true end
+    if btn.Active == false then return true end
+    local sg = btn:FindFirstAncestorWhichIsA("LayerCollector")
+    if sg then
+        for _, d in ipairs(sg:GetDescendants()) do
+            if d:IsA("TextLabel") and d.Visible and d.Text:match("^%s*%d+%.?%d*%s*s?%s*$") then
+                return true                         -- label hitung mundur "5" / "3s"
+            end
+        end
+    end
+    return false
+end
+
+local function clickButton(btn)
+    local fired = false
+    if getconnections then
+        for _, sig in ipairs({btn.MouseButton1Click, btn.Activated}) do
+            local ok, cons = pcall(getconnections, sig)
+            if ok and cons and #cons > 0 then
+                for _, c in ipairs(cons) do
+                    if pcall(function() c:Fire() end) then fired = true end
+                end
+                if fired then break end
+            end
+        end
+    end
+    if fired then return end
+    -- cadangan: klik mouse sungguhan di tengah tombol
+    local pos = btn.AbsolutePosition + btn.AbsoluteSize / 2
+    local sg = btn:FindFirstAncestorWhichIsA("ScreenGui")
+    if not (sg and sg.IgnoreGuiInset) then
+        local inset = GuiService:GetGuiInset()
+        pos = pos + inset
+    end
+    pcall(function()
+        VIM:SendMouseButtonEvent(pos.X, pos.Y, 0, true, game, 0)
+        task.wait(0.05)
+        VIM:SendMouseButtonEvent(pos.X, pos.Y, 0, false, game, 0)
+    end)
+end
+
+local function handleDeath()
+    respawnBusy = true
+    releaseAll()
+    setCam(false)
+    clearRoute()
+    prefetch = nil
+    local t0 = os.clock()
+    local readySince, lastClick = nil, 0
+    while gui.Parent and respawnOn and os.clock() - t0 < CONFIG.RESPAWN_MAX_WAIT do
+        if not diedScreenShown() and not findRespawnButton() then break end
+        local btn, lbl = findRespawnButton()
+        if btn and not countdownRunning(btn, lbl) then
+            readySince = readySince or os.clock()
+            if os.clock() - readySince >= CONFIG.RESPAWN_EXTRA_DELAY
+                and os.clock() - lastClick >= CONFIG.RESPAWN_RETRY_GAP then
+                setStatus("Hitung mundur selesai, menekan tombol Respawn...")
+                clickButton(btn)
+                lastClick = os.clock()
+            end
+        else
+            readySince = nil
+            local txt = lbl and lbl.Text or "..."
+            setStatus(("You Died: menunggu waktu respawn (%s)"):format(txt))
+        end
+        task.wait(0.2)
+    end
+    -- tunggu karakter baru siap
+    local c = lp.Character
+    if c then c:WaitForChild("HumanoidRootPart", 10) end
+    task.wait(1)
+    respawnBusy = false
+    if running then
+        setStatus("Sudah respawn, lanjut menambang...")
+        needRescan = true
+    end
+end
+
+task.spawn(function()
+    while gui.Parent do
+        if respawnOn and not respawnBusy and diedScreenShown() then
+            local ok, err = pcall(handleDeath)
+            if not ok then warn("autoRespawn error:", err) end
+            respawnBusy = false
+        end
+        task.wait(0.5)
+    end
+end)
 
 ----------------------------------------------------------------
 -- Respawn karakter: lepas tombol & kembalikan kamera (loop otomatis pakai karakter baru)
