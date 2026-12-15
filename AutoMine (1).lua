@@ -2276,6 +2276,20 @@ end
 -- GRAFIK MINIMAL + menu pop up pengaturan
 ----------------------------------------------------------------
 ;xpcall(function()
+    -- tombol pembuka dibuat paling awal supaya selalu ada; popup dibuat di bawah
+    local popup
+    local gfxBtn = mkBtn("PENGATURAN GRAFIK", 554, COLORS.blue)
+    statusBox.Position = UDim2.new(0, 10, 0, 592)
+    body.CanvasSize = UDim2.new(0, 0, 0, 692)
+    gfxBtn.MouseButton1Click:Connect(function()
+        if popup then
+            popup.Visible = not popup.Visible
+            if popup.Visible then popup.Parent = gui end
+        else
+            setStatus("Menu grafik belum siap / gagal dibuat, lihat pesan merah di layar.")
+        end
+    end)
+
     local Lighting = game:GetService("Lighting")
     local HttpService = game:GetService("HttpService")
     local terrain = Workspace:FindFirstChildOfClass("Terrain")
@@ -2655,10 +2669,11 @@ end
     local canvasH = TOP_H + #ITEMS * ROW_H + 10
     local popH = math.clamp(HEAD_H + canvasH, 200, math.max(200, viewH - 60))
 
-    local popup = Instance.new("Frame", gui)
+    popup = Instance.new("Frame", gui)
     popup.Name = "GrafikMenu"
     popup.Size = UDim2.new(0, POP_W, 0, popH)
     popup.Position = UDim2.new(0, WIDTH + 40, 0, 60)
+    popup.ZIndex = 50
     popup.BackgroundColor3 = COLORS.bg
     popup.BorderSizePixel = 0
     popup.Visible = false
@@ -2800,10 +2815,6 @@ end
     end
 
     -- tombol pembuka di menu utama (status box digeser ke bawah)
-    local gfxBtn = mkBtn("PENGATURAN GRAFIK", 554, COLORS.blue)
-    statusBox.Position = UDim2.new(0, 10, 0, 592)
-    body.CanvasSize = UDim2.new(0, 0, 0, 692)
-    gfxBtn.MouseButton1Click:Connect(function() popup.Visible = not popup.Visible end)
     pClose.MouseButton1Click:Connect(function() popup.Visible = false end)
 
     ------------------------------------------------------------
@@ -2853,7 +2864,20 @@ end
         task.wait(1)
         fullApply()
     end)
-end, function(e) warn("Modul grafik error:", e) end)
+end, function(e)
+    warn("Modul grafik error:", e)
+    pcall(function()
+        local l = Instance.new("TextLabel", gui)
+        l.Size = UDim2.new(0, 520, 0, 60)
+        l.Position = UDim2.new(0.5, -260, 0, 4)
+        l.BackgroundColor3 = Color3.fromRGB(120, 20, 20)
+        l.TextColor3 = Color3.new(1, 1, 1)
+        l.TextWrapped = true
+        l.TextSize = 12
+        l.Font = Enum.Font.Gotham
+        l.Text = "Modul grafik error: " .. tostring(e) .. "\n" .. tostring(debug.traceback())
+    end)
+end)
 
 ----------------------------------------------------------------
 -- Pasang titik default & langsung tandai ore di titik koordinat
