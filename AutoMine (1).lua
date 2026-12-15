@@ -2365,6 +2365,7 @@ end
         end
     end
 
+    local emStore = {}                                 -- ParticleEmitter yang dicopot: em -> parent
     local saStore = {}                                 -- SurfaceAppearance yang dicopot: sa -> parent
     local terrColors, terrApplied = {}, false
     local animators = setmetatable({}, {__mode = "k"}) -- animator -> koneksi
@@ -2484,6 +2485,14 @@ end
 
     local function applyInst(d)
         if d:IsA("Terrain") then return end
+        -- partikel (hujan, salju, dll): copot dari workspace supaya benar-benar tidak dirender / tidak bisa dinyalakan game lagi
+        if (gfx.effects or gfx.weather) and d:IsA("ParticleEmitter") then
+            if emStore[d] == nil then
+                emStore[d] = d.Parent or false
+                task.defer(function() pcall(function() if d.Parent then d.Parent = nil end end) end)
+            end
+            return
+        end
         if gfx.weather and not d:IsA("Model") and not d:IsA("Folder") and isWeather(d) then
             if d:IsA("ParticleEmitter") or d:IsA("Beam") or d:IsA("Trail") or d:IsA("Smoke")
                 or d:IsA("Fire") or d:IsA("Sparkles") or d:IsA("Clouds") then
@@ -2627,6 +2636,12 @@ end
     ------------------------------------------------------------
     local function turnOff(id)
         restoreFeature(id)
+        if (id == "effects" or id == "weather") and not gfx.effects and not gfx.weather then
+            for em, par in pairs(emStore) do
+                if par and par.Parent then pcall(function() em.Parent = par end) end
+                emStore[em] = nil
+            end
+        end
         if id == "distance" then uncullAll() end
         if id == "anim" then unhookAnimators() end
         if id == "terrain" then restoreTerrainColors() end
@@ -2828,6 +2843,11 @@ end
                 end
             end
             tick = tick + 1
+            if tick % 40 == 0 then
+                for em, par in pairs(emStore) do
+                    if par and not par.Parent then emStore[em] = nil end   -- induk sudah hilang dari game
+                end
+            end
             if tick % 4 == 0 and anyOn() and not busy then pcall(enforceGlobal) end
         end
     end)
