@@ -2673,12 +2673,10 @@ end
     popup.Name = "GrafikMenu"
     popup.Size = UDim2.new(0, POP_W, 0, popH)
     popup.Position = UDim2.new(0, WIDTH + 40, 0, 60)
-    popup.ZIndex = 50
     popup.BackgroundColor3 = COLORS.bg
     popup.BorderSizePixel = 0
     popup.Visible = false
     popup.ClipsDescendants = true
-    popup.ZIndex = 5
     Instance.new("UICorner", popup).CornerRadius = UDim.new(0, 10)
     do
         local s = Instance.new("UIStroke", popup)
