@@ -2292,13 +2292,14 @@ end
         {id = "terrain",   name = "Terrain polos"},
         {id = "texture",   name = "Tekstur polos"},
         {id = "sky",       name = "Matikan awan / atmosfer / langit"},
+        {id = "weather",   name = "Matikan cuaca (hujan, salju, petir, dll)"},
         {id = "quality",   name = "Kualitas render terendah"},
         {id = "accessory", name = "Sembunyikan aksesoris player lain"},
         {id = "sound",     name = "Bisukan suara game"},
     }
     local gfx = {
         shadow = true, reflect = true, effects = true, anim = true, distance = true,
-        terrain = true, texture = true, sky = true, quality = true,
+        terrain = true, texture = true, sky = true, weather = true, quality = true,
         accessory = false, sound = false,
     }
     local gfxDist = CONFIG.GFX_DISTANCE
@@ -2456,8 +2457,32 @@ end
     ------------------------------------------------------------
     -- terapkan ke satu instance
     ------------------------------------------------------------
+    local WEATHER_WORDS = {"rain", "snow", "storm", "weather", "thunder", "lightning", "hail", "blizzard", "sandstorm", "fog", "cloud", "drizzle"}
+    local function isWeather(d)
+        local o = d
+        for _ = 1, 4 do
+            if not o or o == Workspace or o == Lighting then return false end
+            if nameHas(o.Name, WEATHER_WORDS) then return true end
+            o = o.Parent
+        end
+        return false
+    end
+
     local function applyInst(d)
         if d:IsA("Terrain") then return end
+        if gfx.weather and not d:IsA("Model") and not d:IsA("Folder") and isWeather(d) then
+            if d:IsA("ParticleEmitter") or d:IsA("Beam") or d:IsA("Trail") or d:IsA("Smoke")
+                or d:IsA("Fire") or d:IsA("Sparkles") or d:IsA("Clouds") then
+                setProp("weather", d, "Enabled", false)
+            elseif d:IsA("Sound") then
+                setProp("weather", d, "Volume", 0)
+            elseif d:IsA("Atmosphere") then
+                setProp("weather", d, "Density", 0)
+                setProp("weather", d, "Haze", 0)
+            elseif d:IsA("BasePart") and not d.CanCollide and d.Name:sub(1, 9) ~= "AutoMine_" and not (lp.Character and d:IsDescendantOf(lp.Character)) then
+                setProp("weather", d, "Transparency", 1)
+            end
+        end
         if d:IsA("BasePart") then
             if d.Name:sub(1, 9) == "AutoMine_" then return end
             if gfx.shadow then setProp("shadow", d, "CastShadow", false) end
