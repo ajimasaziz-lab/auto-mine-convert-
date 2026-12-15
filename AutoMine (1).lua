@@ -24,7 +24,12 @@
          - tombol AUTO Q PICKAXE: ON/OFF di menu
      v8: - AUTO RESPAWN: kalau muncul teks "You Died", tambang dijeda, tunggu hitung mundur selesai
            (tombol Respawn muncul & tidak berisi angka lagi), lalu tombol "Respawn" ditekan otomatis
-         - tombol AUTO RESPAWN: ON/OFF di menu ]]--
+         - tombol AUTO RESPAWN: ON/OFF di menu
+     v9: - GRAFIK MINIMAL otomatis aktif: bayangan, pantulan, efek visual, animasi mob & player lain dimatikan,
+           jarak render 60 stud (kabut + sembunyikan objek jauh), terrain polos, tekstur polos, awan/atmosfer off,
+           kualitas render terendah
+         - tombol PENGATURAN GRAFIK membuka menu pop up: ON/OFF tiap pengaturan + jarak render bisa diubah
+         - pilihan disimpan ke file (CONFIG.GFX_SAVE_FILE) dan dipakai lagi setelah rejoin ]]--
 
 if not game:IsLoaded() then game.Loaded:Wait() end
 
@@ -117,6 +122,11 @@ local CONFIG = {
     RESPAWN_EXTRA_DELAY = 0.5,         -- detik: jeda tambahan setelah hitung mundur selesai
     RESPAWN_RETRY_GAP   = 1.5,         -- detik: jeda antar klik kalau layar mati belum hilang
     RESPAWN_MAX_WAIT    = 90,          -- detik: batas maksimal menunggu di layar mati
+
+    -- grafik minimal
+    GFX_DISTANCE      = 60,            -- stud: jarak render (bisa diubah di menu grafik)
+    GFX_SAVE_FILE     = "AutoMine_Grafik.json", -- file simpanan pilihan ON/OFF grafik
+    GFX_TERRAIN_COLOR = Color3.fromRGB(105, 125, 95), -- warna polos terrain
 }
 
 local Players = game:GetService("Players")
@@ -2260,6 +2270,564 @@ do
             end
         end))
     end
+end
+
+----------------------------------------------------------------
+-- GRAFIK MINIMAL + menu pop up pengaturan
+----------------------------------------------------------------
+do
+    local Lighting = game:GetService("Lighting")
+    local HttpService = game:GetService("HttpService")
+    local terrain = Workspace:FindFirstChildOfClass("Terrain")
+    local rs, ugs
+    pcall(function() rs = settings().Rendering end)
+    pcall(function() ugs = UserSettings():GetService("UserGameSettings") end)
+
+    local ITEMS = {
+        {id = "shadow",    name = "Matikan bayangan"},
+        {id = "reflect",   name = "Matikan pantulan"},
+        {id = "effects",   name = "Matikan efek visual"},
+        {id = "anim",      name = "Matikan animasi mob & player lain"},
+        {id = "distance",  name = "Jarak render terbatas"},
+        {id = "terrain",   name = "Terrain polos"},
+        {id = "texture",   name = "Tekstur polos"},
+        {id = "sky",       name = "Matikan awan / atmosfer / langit"},
+        {id = "quality",   name = "Kualitas render terendah"},
+        {id = "accessory", name = "Sembunyikan aksesoris player lain"},
+        {id = "sound",     name = "Bisukan suara game"},
+    }
+    local gfx = {
+        shadow = true, reflect = true, effects = true, anim = true, distance = true,
+        terrain = true, texture = true, sky = true, quality = true,
+        accessory = false, sound = false,
+    }
+    local gfxDist = CONFIG.GFX_DISTANCE
+
+    -- muat pilihan tersimpan
+    pcall(function()
+        if isfile and readfile and isfile(CONFIG.GFX_SAVE_FILE) then
+            local t = HttpService:JSONDecode(readfile(CONFIG.GFX_SAVE_FILE))
+            for k in pairs(gfx) do
+                if type(t[k]) == "boolean" then gfx[k] = t[k] end
+            end
+            if type(t.distance) == "number" and t.distance >= 20 and t.distance <= 2000 then
+                gfxDist = t.distance
+            end
+        end
+    end)
+    local function saveGfx()
+        pcall(function()
+            if writefile then
+                local t = {distance = gfxDist}
+                for k, v in pairs(gfx) do t[k] = v end
+                writefile(CONFIG.GFX_SAVE_FILE, HttpService:JSONEncode(t))
+            end
+        end)
+    end
+
+    ------------------------------------------------------------
+    -- simpan nilai asli supaya bisa dikembalikan saat OFF
+    ------------------------------------------------------------
+    local orig = setmetatable({}, {__mode = "k"})     -- orig[inst]["fitur:Prop"] = nilai asli
+    local function setProp(feature, inst, prop, value)
+        local ok, cur = pcall(function() return inst[prop] end)
+        if not ok then return end
+        local o = orig[inst]
+        if not o then o = {} orig[inst] = o end
+        local k = feature .. ":" .. prop
+        if o[k] == nil then o[k] = cur end
+        if cur ~= value then pcall(function() inst[prop] = value end) end
+    end
+    local function restoreFeature(feature)
+        local prefix = feature .. ":"
+        for inst, o in pairs(orig) do
+            for k, v in pairs(o) do
+                if k:sub(1, #prefix) == prefix then
+                    pcall(function() inst[k:sub(#prefix + 1)] = v end)
+                    o[k] = nil
+                end
+            end
+        end
+    end
+
+    local saStore = {}                                 -- SurfaceAppearance yang dicopot: sa -> parent
+    local terrColors, terrApplied = {}, false
+    local animators = setmetatable({}, {__mode = "k"}) -- animator -> koneksi
+    local culled = setmetatable({}, {__mode = "k"})
+    local noCull = setmetatable({}, {__mode = "k"})
+    local cullSet = setmetatable({}, {__mode = "k"})
+    local cullList, cullIdx = {}, 1
+
+    ------------------------------------------------------------
+    -- animasi
+    ------------------------------------------------------------
+    local function stopTracks(an)
+        local ok, tr = pcall(an.GetPlayingAnimationTracks, an)
+        if ok and tr then
+            for _, t in ipairs(tr) do pcall(t.Stop, t, 0) end
+        end
+    end
+    local function hookAnimator(an)
+        if animators[an] then return end
+        if lp.Character and an:IsDescendantOf(lp.Character) then return end   -- animasi karakter sendiri dibiarkan
+        animators[an] = an.AnimationPlayed:Connect(function(t) pcall(t.Stop, t, 0) end)
+        stopTracks(an)
+    end
+    local function unhookAnimators()
+        for an, c in pairs(animators) do
+            pcall(function() c:Disconnect() end)
+            animators[an] = nil
+        end
+    end
+
+    ------------------------------------------------------------
+    -- terrain polos
+    ------------------------------------------------------------
+    local function applyTerrainColors()
+        if terrApplied or not terrain then return end
+        terrApplied = true
+        for _, m in ipairs(Enum.Material:GetEnumItems()) do
+            if m ~= Enum.Material.Water and m ~= Enum.Material.Air then
+                local ok, c = pcall(terrain.GetMaterialColor, terrain, m)
+                if ok and c then
+                    terrColors[m] = c
+                    pcall(terrain.SetMaterialColor, terrain, m, CONFIG.GFX_TERRAIN_COLOR)
+                end
+            end
+        end
+    end
+    local function restoreTerrainColors()
+        if terrain then
+            for m, c in pairs(terrColors) do pcall(terrain.SetMaterialColor, terrain, m, c) end
+        end
+        terrColors, terrApplied = {}, false
+    end
+
+    ------------------------------------------------------------
+    -- sembunyikan objek di luar jarak render
+    ------------------------------------------------------------
+    local function cullAdd(p)
+        if cullSet[p] then return end
+        cullSet[p] = true
+        cullList[#cullList + 1] = p
+    end
+    local function cullStep()
+        local cam = camera()
+        if not cam then return end
+        local cpos = cam.CFrame.Position
+        local char = lp.Character
+        local budget = 1500
+        local n = #cullList
+        while budget > 0 and n > 0 do
+            if cullIdx > n then cullIdx = 1 return end
+            local p = cullList[cullIdx]
+            if not p.Parent then
+                cullList[cullIdx] = cullList[n]
+                cullList[n] = nil
+                n = n - 1
+            else
+                budget = budget - 1
+                local far = (p.Position - cpos).Magnitude - p.Size.Magnitude * 0.5 > gfxDist
+                if far then
+                    if not culled[p] and not noCull[p] then
+                        if p.Name:sub(1, 9) == "AutoMine_" or (char and p:IsDescendantOf(char)) then
+                            noCull[p] = true
+                        else
+                            culled[p] = true
+                            p.LocalTransparencyModifier = 1
+                        end
+                    end
+                elseif culled[p] then
+                    culled[p] = nil
+                    p.LocalTransparencyModifier = 0
+                end
+                cullIdx = cullIdx + 1
+            end
+        end
+    end
+    local function uncullAll()
+        for p in pairs(culled) do
+            pcall(function() p.LocalTransparencyModifier = 0 end)
+            culled[p] = nil
+        end
+        cullList, cullSet, cullIdx = {}, setmetatable({}, {__mode = "k"}), 1
+    end
+
+    ------------------------------------------------------------
+    -- terapkan ke satu instance
+    ------------------------------------------------------------
+    local function applyInst(d)
+        if d:IsA("Terrain") then return end
+        if d:IsA("BasePart") then
+            if d.Name:sub(1, 9) == "AutoMine_" then return end
+            if gfx.shadow then setProp("shadow", d, "CastShadow", false) end
+            if gfx.reflect then setProp("reflect", d, "Reflectance", 0) end
+            if gfx.texture then
+                setProp("texture", d, "Material", Enum.Material.SmoothPlastic)
+                if d:IsA("MeshPart") then setProp("texture", d, "TextureID", "") end
+            end
+            if gfx.accessory and d.Name == "Handle" then
+                local a = d.Parent
+                if a and a:IsA("Accessory") and a.Parent ~= lp.Character then
+                    setProp("accessory", d, "Transparency", 1)
+                end
+            end
+            if gfx.distance then cullAdd(d) end
+            return
+        end
+
+        if gfx.effects then
+            if d:IsA("ParticleEmitter") or d:IsA("Trail") or d:IsA("Beam") or d:IsA("Fire")
+                or d:IsA("Smoke") or d:IsA("Sparkles") or d:IsA("Highlight") or d:IsA("PostEffect") then
+                setProp("effects", d, "Enabled", false)
+                return
+            elseif d:IsA("Explosion") then
+                setProp("effects", d, "Visible", false)
+                return
+            end
+        end
+        if gfx.shadow and d:IsA("Light") then setProp("shadow", d, "Shadows", false) end
+        if gfx.texture then
+            if d:IsA("Decal") then                     -- Decal & Texture
+                setProp("texture", d, "Transparency", 1)
+            elseif d:IsA("SurfaceAppearance") then
+                if saStore[d] == nil then
+                    saStore[d] = d.Parent or false
+                    if d.Parent then d.Parent = nil end
+                end
+            elseif d:IsA("Shirt") then
+                setProp("texture", d, "ShirtTemplate", "")
+            elseif d:IsA("Pants") then
+                setProp("texture", d, "PantsTemplate", "")
+            elseif d:IsA("ShirtGraphic") then
+                setProp("texture", d, "Graphic", "")
+            end
+        end
+        if d:IsA("Atmosphere") then
+            if gfx.sky then
+                setProp("sky", d, "Density", 0)
+                setProp("sky", d, "Haze", 0)
+                setProp("sky", d, "Glare", 0)
+            end
+            if gfx.distance then setProp("distance", d, "Density", 0) end
+        elseif gfx.sky and d:IsA("Clouds") then
+            setProp("sky", d, "Enabled", false)
+        elseif gfx.sky and d:IsA("Sky") then
+            setProp("sky", d, "CelestialBodiesShown", false)
+            setProp("sky", d, "StarCount", 0)
+        end
+        if gfx.anim and d:IsA("Animator") then hookAnimator(d) end
+    end
+
+    -- pengaturan tingkat global (Lighting, terrain, kualitas); diulang berkala karena game bisa mengembalikannya
+    local function enforceGlobal()
+        if gfx.shadow then
+            setProp("shadow", Lighting, "GlobalShadows", false)
+            pcall(function() setProp("shadow", Lighting, "ShadowSoftness", 0) end)
+        end
+        if gfx.reflect then
+            setProp("reflect", Lighting, "EnvironmentSpecularScale", 0)
+            if terrain then setProp("reflect", terrain, "WaterReflectance", 0) end
+        end
+        if gfx.distance then
+            setProp("distance", Lighting, "FogEnd", gfxDist)
+            setProp("distance", Lighting, "FogStart", math.floor(gfxDist * 0.6))
+        end
+        if gfx.terrain and terrain then
+            setProp("terrain", terrain, "Decoration", false)
+            setProp("terrain", terrain, "WaterWaveSize", 0)
+            setProp("terrain", terrain, "WaterWaveSpeed", 0)
+            applyTerrainColors()
+        end
+        if gfx.sky and terrain then
+            local cl = terrain:FindFirstChildOfClass("Clouds")
+            if cl then setProp("sky", cl, "Enabled", false) end
+        end
+        if gfx.quality and rs then
+            setProp("quality", rs, "QualityLevel", Enum.QualityLevel.Level01)
+            setProp("quality", rs, "MeshPartDetailLevel", Enum.MeshPartDetailLevel.Level04)
+        end
+        if gfx.sound and ugs then
+            setProp("sound", ugs, "MasterVolume", 0)
+        end
+    end
+
+    local busy, again = false, false
+    local function fullApply()
+        if busy then again = true return end
+        busy = true
+        repeat
+            again = false
+            pcall(enforceGlobal)
+            local n = 0
+            for _, root in ipairs({Workspace, Lighting}) do
+                for _, d in ipairs(root:GetDescendants()) do
+                    n = n + 1
+                    if n % 2500 == 0 then task.wait() end
+                    pcall(applyInst, d)
+                end
+            end
+        until not again
+        busy = false
+    end
+
+    local function anyOn()
+        for _, on in pairs(gfx) do if on then return true end end
+        return false
+    end
+
+    table.insert(connections, Workspace.DescendantAdded:Connect(function(d)
+        if anyOn() then pcall(applyInst, d) end
+    end))
+    table.insert(connections, Lighting.DescendantAdded:Connect(function(d)
+        if anyOn() then pcall(applyInst, d) end
+    end))
+
+    ------------------------------------------------------------
+    -- ON / OFF satu pengaturan
+    ------------------------------------------------------------
+    local function turnOff(id)
+        restoreFeature(id)
+        if id == "distance" then uncullAll() end
+        if id == "anim" then unhookAnimators() end
+        if id == "terrain" then restoreTerrainColors() end
+        if id == "texture" then
+            for sa, par in pairs(saStore) do
+                if par and par.Parent then pcall(function() sa.Parent = par end) end
+                saStore[sa] = nil
+            end
+        end
+    end
+
+    local rowBtns = {}
+    local function refreshRow(id)
+        local b = rowBtns[id]
+        if not b then return end
+        local on = gfx[id]
+        b.Text = on and "ON" or "OFF"
+        b.BackgroundColor3 = on and COLORS.accent or COLORS.field
+        b.TextColor3 = on and Color3.fromRGB(10, 30, 15) or Color3.new(1, 1, 1)
+    end
+
+    local function setGfx(id, on)
+        if gfx[id] == on then return end
+        gfx[id] = on
+        refreshRow(id)
+        if on then task.spawn(fullApply) else turnOff(id) end
+        saveGfx()
+    end
+
+    ------------------------------------------------------------
+    -- menu pop up
+    ------------------------------------------------------------
+    local POP_W, ROW_H = 280, 30
+    local HEAD_H, TOP_H = 32, 78
+    local viewH = 700
+    do
+        local cam = camera()
+        if cam then viewH = cam.ViewportSize.Y end
+    end
+    local canvasH = TOP_H + #ITEMS * ROW_H + 10
+    local popH = math.clamp(HEAD_H + canvasH, 200, math.max(200, viewH - 60))
+
+    local popup = Instance.new("Frame", gui)
+    popup.Name = "GrafikMenu"
+    popup.Size = UDim2.new(0, POP_W, 0, popH)
+    popup.Position = UDim2.new(0, WIDTH + 40, 0, 60)
+    popup.BackgroundColor3 = COLORS.bg
+    popup.BorderSizePixel = 0
+    popup.Visible = false
+    popup.ClipsDescendants = true
+    popup.ZIndex = 5
+    Instance.new("UICorner", popup).CornerRadius = UDim.new(0, 10)
+    do
+        local s = Instance.new("UIStroke", popup)
+        s.Color = Color3.fromRGB(70, 75, 95)
+        s.Thickness = 1
+    end
+
+    local pBar = Instance.new("Frame", popup)
+    pBar.Size = UDim2.new(1, 0, 0, HEAD_H)
+    pBar.BackgroundColor3 = COLORS.bar
+    pBar.BorderSizePixel = 0
+    pBar.Active = true
+    local pTitle = Instance.new("TextLabel", pBar)
+    pTitle.Size = UDim2.new(1, -50, 1, 0)
+    pTitle.Position = UDim2.new(0, 12, 0, 0)
+    pTitle.BackgroundTransparency = 1
+    pTitle.Text = "PENGATURAN GRAFIK"
+    pTitle.TextColor3 = COLORS.text
+    pTitle.Font = Enum.Font.GothamBold
+    pTitle.TextSize = 12
+    pTitle.TextXAlignment = Enum.TextXAlignment.Left
+    local pClose = Instance.new("TextButton", pBar)
+    pClose.Size = UDim2.new(0, 26, 0, 22)
+    pClose.Position = UDim2.new(1, -34, 0.5, -11)
+    pClose.BackgroundColor3 = COLORS.red
+    pClose.TextColor3 = Color3.new(1, 1, 1)
+    pClose.Font = Enum.Font.GothamBold
+    pClose.TextSize = 14
+    pClose.Text = "×"
+    Instance.new("UICorner", pClose).CornerRadius = UDim.new(0, 6)
+
+    local pBody = Instance.new("ScrollingFrame", popup)
+    pBody.Size = UDim2.new(1, 0, 1, -HEAD_H)
+    pBody.Position = UDim2.new(0, 0, 0, HEAD_H)
+    pBody.BackgroundTransparency = 1
+    pBody.BorderSizePixel = 0
+    pBody.CanvasSize = UDim2.new(0, 0, 0, canvasH)
+    pBody.ScrollBarThickness = 4
+    pBody.ScrollingDirection = Enum.ScrollingDirection.Y
+
+    local function pBtn(text, x, y, w, color)
+        local b = Instance.new("TextButton", pBody)
+        b.Size = UDim2.new(0, w, 0, 26)
+        b.Position = UDim2.new(0, x, 0, y)
+        b.BackgroundColor3 = color
+        b.TextColor3 = Color3.new(1, 1, 1)
+        b.Font = Enum.Font.GothamBold
+        b.TextSize = 11
+        b.Text = text
+        Instance.new("UICorner", b).CornerRadius = UDim.new(0, 6)
+        return b
+    end
+
+    local allOn  = pBtn("SEMUA ON", 10, 6, 125, COLORS.green)
+    local allOff = pBtn("SEMUA OFF", 145, 6, 125, COLORS.red)
+
+    local dl = Instance.new("TextLabel", pBody)
+    dl.Size = UDim2.new(0, 170, 0, 26)
+    dl.Position = UDim2.new(0, 12, 0, 42)
+    dl.BackgroundTransparency = 1
+    dl.Text = "Jarak render (stud):"
+    dl.TextColor3 = COLORS.muted
+    dl.Font = Enum.Font.Gotham
+    dl.TextSize = 12
+    dl.TextXAlignment = Enum.TextXAlignment.Left
+    local distBox = Instance.new("TextBox", pBody)
+    distBox.Size = UDim2.new(0, 64, 0, 26)
+    distBox.Position = UDim2.new(0, 206, 0, 42)
+    distBox.Text = tostring(gfxDist)
+    distBox.BackgroundColor3 = COLORS.field
+    distBox.TextColor3 = COLORS.text
+    distBox.Font = Enum.Font.Gotham
+    distBox.TextSize = 13
+    distBox.ClearTextOnFocus = false
+    Instance.new("UICorner", distBox).CornerRadius = UDim.new(0, 6)
+
+    for i, it in ipairs(ITEMS) do
+        local y = TOP_H + (i - 1) * ROW_H
+        local l = Instance.new("TextLabel", pBody)
+        l.Size = UDim2.new(0, 196, 0, 26)
+        l.Position = UDim2.new(0, 12, 0, y)
+        l.BackgroundTransparency = 1
+        l.Text = it.name
+        l.TextColor3 = COLORS.text
+        l.Font = Enum.Font.Gotham
+        l.TextSize = 12
+        l.TextWrapped = true
+        l.TextXAlignment = Enum.TextXAlignment.Left
+        local b = pBtn("", 214, y, 56, COLORS.field)
+        rowBtns[it.id] = b
+        refreshRow(it.id)
+        b.MouseButton1Click:Connect(function() setGfx(it.id, not gfx[it.id]) end)
+    end
+
+    allOn.MouseButton1Click:Connect(function()
+        for _, it in ipairs(ITEMS) do setGfx(it.id, true) end
+        setStatus("Semua pengaturan grafik: ON")
+    end)
+    allOff.MouseButton1Click:Connect(function()
+        for _, it in ipairs(ITEMS) do setGfx(it.id, false) end
+        setStatus("Semua pengaturan grafik: OFF (grafik asli dikembalikan)")
+    end)
+    distBox.FocusLost:Connect(function()
+        local n = tonumber(distBox.Text)
+        if n and n >= 20 and n <= 2000 then
+            gfxDist = n
+            saveGfx()
+            if gfx.distance then task.spawn(function() pcall(enforceGlobal) end) end
+            setStatus(("Jarak render: %d stud."):format(n))
+        else
+            distBox.Text = tostring(gfxDist)
+        end
+    end)
+
+    -- drag popup lewat title bar (mouse & touch)
+    do
+        local dragging, dragStart, startPos
+        table.insert(connections, pBar.InputBegan:Connect(function(i)
+            if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+                dragging, dragStart, startPos = true, i.Position, popup.Position
+            end
+        end))
+        table.insert(connections, UserInputService.InputChanged:Connect(function(i)
+            if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
+                local d = i.Position - dragStart
+                popup.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+            end
+        end))
+        table.insert(connections, UserInputService.InputEnded:Connect(function(i)
+            if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+                dragging = false
+            end
+        end))
+    end
+
+    -- tombol pembuka di menu utama (status box digeser ke bawah)
+    local gfxBtn = mkBtn("PENGATURAN GRAFIK", 554, COLORS.blue)
+    statusBox.Position = UDim2.new(0, 10, 0, 592)
+    body.CanvasSize = UDim2.new(0, 0, 0, 692)
+    gfxBtn.MouseButton1Click:Connect(function() popup.Visible = not popup.Visible end)
+    pClose.MouseButton1Click:Connect(function() popup.Visible = false end)
+
+    ------------------------------------------------------------
+    -- loop pemelihara (animasi, pengaturan global, culling)
+    ------------------------------------------------------------
+    task.spawn(function()
+        local tick = 0
+        while gui.Parent do
+            task.wait(0.5)
+            if gfx.anim then
+                for an in pairs(animators) do
+                    if an.Parent then stopTracks(an) else animators[an] = nil end
+                end
+            end
+            tick = tick + 1
+            if tick % 4 == 0 and anyOn() and not busy then pcall(enforceGlobal) end
+        end
+    end)
+    task.spawn(function()
+        while gui.Parent do
+            if gfx.distance then
+                pcall(cullStep)
+                task.wait(0.05)
+            else
+                task.wait(0.5)
+            end
+        end
+    end)
+
+    ------------------------------------------------------------
+    -- kembalikan grafik asli saat script ditutup / dijalankan ulang
+    ------------------------------------------------------------
+    local function shutdown()
+        for _, it in ipairs(ITEMS) do
+            gfx[it.id] = false
+            pcall(turnOff, it.id)
+        end
+    end
+    closeBtn.MouseButton1Click:Connect(shutdown)
+    local prevStop = env.__AutoMineStop
+    env.__AutoMineStop = function()
+        pcall(shutdown)
+        if prevStop then prevStop() end
+    end
+
+    task.spawn(function()
+        task.wait(1)
+        fullApply()
+    end)
 end
 
 ----------------------------------------------------------------
